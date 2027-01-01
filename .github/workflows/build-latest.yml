@@ -19,9 +19,10 @@ on:
 permissions:
   contents: read
 
+# A run stops the one before it, which the original may have moved past; what that one compiled is kept, and this one goes on from there.
 concurrency:
-  group: build-latest
-  cancel-in-progress: false
+  group: build
+  cancel-in-progress: true
 
 env:
   ORIGINAL: ServeurpersoCom/acestep.cpp
@@ -134,6 +135,7 @@ jobs:
           echo "CMAKE_PREFIX_PATH=$(cygpath -m "$RUNNER_TEMP/spirv-installed")" >> "$GITHUB_ENV"
 
       # Most of a build's time is CUDA's part, which seldom changes: what is compiled is kept for the next build, which compiles only what changed.
+      # GitHub deletes it once nothing has used it for 7 days; the next build then compiles everything.
       - name: What was compiled before
         if: matrix.backend == 'cuda13'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -182,8 +184,9 @@ jobs:
           [ "${{ matrix.backend }}" != cuda13 ] || ccache --zero-stats
           cmake --build build --target ace-server
           [ "${{ matrix.backend }}" != cuda13 ] || ccache --show-stats
+      # However the build ended: failed, out of time, or stopped.
       - name: Keep what is compiled
-        if: ${{ !cancelled() && matrix.backend == 'cuda13' }}
+        if: ${{ always() && matrix.backend == 'cuda13' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .ccache
@@ -216,8 +219,9 @@ jobs:
           fi
           ls -la dist
 
-      # What a machine with a GPU has, and GitHub's hasn't: Vulkan's loader, which GPU drivers bring; and for CUDA a stand-in for NVIDIA's driver,
-      # with every function the build calls in it, each of them saying that there is no device. It is never packaged.
+      # What a machine with a GPU has, and GitHub's hasn't: Vulkan's loader, which GPU drivers bring; and for CUDA on Linux a stand-in for NVIDIA's
+      # driver, with every function the build calls in it, each of them saying that there is no device. It is never packaged. On Windows CUDA's
+      # own runtime looks for the driver, and the build starts without it.
       - name: The GPU driver's part
         run: |
           mkdir driver
@@ -228,9 +232,6 @@ jobs:
           elif [ "${{ matrix.backend }}-${{ matrix.os }}" = cuda13-linux ]; then
             nm -D --undefined-only dist/libggml-cuda.so | grep -oE ' cu[A-Z][A-Za-z0-9_]*' | sort -u | sed -E 's/^ (.*)$/int \1(void) { return 100; }/' > driver/driver.c
             gcc -shared -fPIC -Wl,-soname,libcuda.so.1 -o driver/libcuda.so.1 driver/driver.c
-          elif [ "${{ matrix.backend }}-${{ matrix.os }}" = cuda13-windows ]; then
-            dumpbin -nologo -imports:nvcuda.dll dist/ggml-cuda.dll | grep -oE ' cu[A-Z][A-Za-z0-9_]*' | sort -u | sed -E 's/^ (.*)$/__declspec(dllexport) int \1(void) { return 100; }/' > driver/driver.c
-            (cd driver && cl -nologo -LD driver.c -Fenvcuda.dll)
           fi
 
       # With the build's tools and the CUDA toolkit off the path: a library the package lacks is found out here. Asked for its help, the server
@@ -255,27 +256,6 @@ jobs:
           path: acestep-*-x64-*
           compression-level: 0
           retention-days: 3
-
-  # GitHub deletes a cache that nothing has read for 7 days, and the original may go weeks without a change: on a day with nothing to build,
-  # what is compiled is only read.
-  keep:
-    name: Keep what is compiled · ${{ matrix.os }}
-    needs: latest
-    if: needs.latest.outputs.build == 'false'
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: windows, runner: windows-2022 }
-          - { os: linux, runner: ubuntu-22.04 }
-    steps:
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .ccache
-          key: compiled-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: compiled-${{ matrix.os }}-
 
   # All four builds, or none: a release is never half there.
   release:
