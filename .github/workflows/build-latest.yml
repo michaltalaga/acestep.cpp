@@ -1,0 +1,237 @@
+name: Build the latest
+
+# Once a day, and by hand (Actions → Build the latest → Run workflow): has the original, ServeurpersoCom/acestep.cpp, changed since the last
+# release here? If so, its newest commit is built as it is, for Windows and Linux, with CUDA 13 and with Vulkan, and released here under a tag
+# that names the commit: build-<the commit's date>-<the commit>. tAIverns' peon downloads these builds, each pinned by its sha256.
+#
+# The builds are made from the original's own repository, never from this one, so nothing here can hold them back: not a merge that conflicts,
+# and not a change to the original's workflows, which a run's own token may not push. This fork's branch follows the original as well as it can.
+#
+# The actions are pinned by their commits, since what is built here runs on people's own machines.
+#
+# A build is checked only to start: nothing makes music here, and GitHub's machines have no GPU.
+
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-latest
+  cancel-in-progress: false
+
+env:
+  ORIGINAL: ServeurpersoCom/acestep.cpp
+
+jobs:
+  latest:
+    name: The original's newest commit
+    if: github.repository != 'ServeurpersoCom/acestep.cpp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    outputs:
+      commit: ${{ steps.newest.outputs.commit }}
+      tag: ${{ steps.newest.outputs.tag }}
+      build: ${{ steps.newest.outputs.build }}
+    steps:
+      # GitHub turns a public repository's schedules off after 60 days without a commit; turning this one on again starts the count anew.
+      - name: Keep the schedule on
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/build-latest.yml/enable" --silent || echo "::warning::The schedule couldn't be kept on."
+      - name: The newest commit, and whether it is released here
+        id: newest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git clone --quiet --bare --depth 1 "https://github.com/$ORIGINAL" original
+          commit=$(git -C original rev-parse HEAD)
+          tag="build-$(TZ=UTC git -C original show -s --format=%cd --date=format-local:%Y%m%d HEAD)-${commit:0:7}"
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          if grep -qxF "$tag" <<< "$tags"; then build=false; else build=true; fi
+          { echo "commit=$commit"; echo "tag=$tag"; echo "build=$build"; } >> "$GITHUB_OUTPUT"
+          if [ "$build" = true ]; then echo "To build: $ORIGINAL at $commit, as $tag."; else echo "Nothing new: $tag is released here already."; fi | tee -a "$GITHUB_STEP_SUMMARY"
+
+  follow:
+    name: This fork's branch, as the original's
+    if: github.repository != 'ServeurpersoCom/acestep.cpp'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Merge what is new
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if ! gh api -X POST "repos/$GITHUB_REPOSITORY/merge-upstream" -f branch="$BRANCH" --jq .message; then
+            echo "::warning::GitHub didn't merge the original into $BRANCH: press Sync fork on the repository's page. The builds don't depend on it."
+          fi
+
+  build:
+    name: ${{ matrix.os }} · ${{ matrix.backend }}
+    needs: latest
+    if: needs.latest.outputs.build == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, backend: cuda13, runner: windows-2022 }
+          - { os: windows, backend: vulkan, runner: windows-2022 }
+          # Ubuntu 22.04, so that the builds run on any Linux with its C library or a newer one.
+          - { os: linux, backend: cuda13, runner: ubuntu-22.04 }
+          - { os: linux, backend: vulkan, runner: ubuntu-22.04 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: The original, at its newest commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ env.ORIGINAL }}
+          ref: ${{ needs.latest.outputs.commit }}
+          submodules: recursive
+          persist-credentials: false
+      - name: MSVC
+        if: matrix.os == 'windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - name: Ninja
+        uses: seanmiddleditch/gha-setup-ninja@96bed6edff20d1dd61ecff9b75cc519d516e6401 # v5
+      - name: CUDA
+        if: matrix.backend == 'cuda13'
+        uses: Jimver/cuda-toolkit@b6fc3a9f3f15256d9d94ffe1254f9c5a2565cde6 # v0.2.30
+        with:
+          cuda: "13.1.0"
+          method: network
+      - name: Vulkan SDK (Linux)
+        if: matrix.backend == 'vulkan' && matrix.os == 'linux'
+        uses: humbletim/install-vulkan-sdk@30ba978f977e81b72d091fc8888feb1fb26f9aff # v1.2
+        with:
+          version: 1.4.309.0
+          cache: true
+      - name: Vulkan SDK (Windows)
+        if: matrix.backend == 'vulkan' && matrix.os == 'windows'
+        uses: jakoch/install-vulkan-sdk-action@43a0c1de1e1c97899a573078742fc52477f39d60 # v1
+        with:
+          vulkan_version: 1.4.309.0
+          install_runtime: true
+          cache: true
+      - name: SPIR-V headers (Windows)
+        if: matrix.backend == 'vulkan' && matrix.os == 'windows'
+        run: |
+          git clone --quiet --depth 1 --branch vulkan-sdk-1.4.309.0 https://github.com/KhronosGroup/SPIRV-Headers "$RUNNER_TEMP/spirv"
+          cmake -S "$RUNNER_TEMP/spirv" -B "$RUNNER_TEMP/spirv/build" -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/spirv-installed"
+          cmake --build "$RUNNER_TEMP/spirv/build" --target install --config Release
+          echo "CMAKE_PREFIX_PATH=$(cygpath -m "$RUNNER_TEMP/spirv-installed")" >> "$GITHUB_ENV"
+
+      # For any x64 processor with AVX2, not the runner's own (GGML_NATIVE); and with ggml's threads, not OpenMP's, whose library a clean
+      # machine may lack. The CUDA cards are the original's choice: Turing and newer.
+      - name: Build
+        run: |
+          case "${{ matrix.backend }}" in
+            cuda13) backend=-DGGML_CUDA=ON ;;
+            vulkan) backend=-DGGML_VULKAN=ON ;;
+          esac
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF "$backend" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+          cmake --build build --target ace-server
+
+      # The server, its libraries, and what a clean machine lacks: the CUDA runtime, and on Windows Microsoft's C++ runtime.
+      - name: Package
+        run: |
+          mkdir dist
+          cp LICENSE dist/LICENSE.txt
+          cp ggml/LICENSE dist/LICENSE-ggml.txt
+          name="acestep-${{ matrix.os }}-x64-${{ matrix.backend }}"
+          if [ "${{ matrix.os }}" = windows ]; then
+            cp build/ace-server.exe build/*.dll dist/
+            runtime=$(find "$(cygpath -u "$VCToolsRedistDir")/x64" -maxdepth 1 -type d -name 'Microsoft.VC*.CRT' | head -n 1)
+            cp "$runtime"/msvcp140.dll "$runtime"/vcruntime140.dll "$runtime"/vcruntime140_1.dll dist/
+            if [ "${{ matrix.backend }}" = cuda13 ]; then
+              for library in cudart64 cublas64 cublasLt64; do
+                found=$(find "$(cygpath -u "$CUDA_PATH")/bin" -type f -name "${library}_13*.dll" | head -n 1)
+                [ -n "$found" ] || { echo "::error::The CUDA toolkit has no $library."; exit 1; }
+                cp "$found" dist/
+              done
+            fi
+            (cd dist && 7z a -bso0 "../$name.zip" ./*)
+          else
+            cp build/ace-server dist/
+            cp -P build/*.so* dist/
+            if [ "${{ matrix.backend }}" = cuda13 ]; then cp -P "$CUDA_PATH"/lib64/lib{cudart,cublas,cublasLt}.so.13* dist/; fi
+            tar -C dist -czf "$name.tar.gz" .
+          fi
+          ls -la dist
+
+      # What a machine with a GPU has, and GitHub's hasn't: Vulkan's loader, which GPU drivers bring; and for CUDA a stand-in for NVIDIA's driver,
+      # with every function the build calls in it, each of them saying that there is no device. It is never packaged.
+      - name: The GPU driver's part
+        run: |
+          mkdir driver
+          if [ "${{ matrix.backend }}-${{ matrix.os }}" = vulkan-linux ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq libvulkan1
+          elif [ "${{ matrix.backend }}-${{ matrix.os }}" = vulkan-windows ]; then
+            cp "$(find "$(cygpath -u "$VULKAN_SDK")/runtime" -path '*x64*' -iname vulkan-1.dll | head -n 1)" driver/
+          elif [ "${{ matrix.backend }}-${{ matrix.os }}" = cuda13-linux ]; then
+            nm -D --undefined-only dist/libggml-cuda.so | grep -oE ' cu[A-Z][A-Za-z0-9_]*' | sort -u | sed -E 's/^ (.*)$/int \1(void) { return 100; }/' > driver/driver.c
+            gcc -shared -fPIC -Wl,-soname,libcuda.so.1 -o driver/libcuda.so.1 driver/driver.c
+          elif [ "${{ matrix.backend }}-${{ matrix.os }}" = cuda13-windows ]; then
+            dumpbin -nologo -imports:nvcuda.dll dist/ggml-cuda.dll | grep -oE ' cu[A-Z][A-Za-z0-9_]*' | sort -u | sed -E 's/^ (.*)$/__declspec(dllexport) int \1(void) { return 100; }/' > driver/driver.c
+            (cd driver && cl -nologo -LD driver.c -Fenvcuda.dll)
+          fi
+
+      # With the build's tools and the CUDA toolkit off the path: a library the package lacks is found out here. Asked for its help, the server
+      # says its version first, and ends with 1.
+      - name: Starts
+        env:
+          COMMIT: ${{ needs.latest.outputs.commit }}
+        run: |
+          driver="$PWD/driver"
+          cd dist
+          if [ "${{ matrix.os }}" = windows ]; then
+            said=$(env PATH="$driver:/c/Windows/System32:/c/Windows:/usr/bin" ./ace-server.exe --help 2>&1 || true)
+          else
+            said=$(env PATH=/usr/bin:/bin LD_LIBRARY_PATH="$driver" ./ace-server --help 2>&1 || true)
+          fi
+          echo "$said"
+          grep -q "^acestep.cpp ${COMMIT:0:7}" <<< "$said"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.os }}-${{ matrix.backend }}
+          path: acestep-*-x64-*
+          compression-level: 0
+          retention-days: 3
+
+  # All four builds, or none: a release is never half there.
+  release:
+    name: Release
+    needs: [latest, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: builds
+          merge-multiple: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.latest.outputs.tag }}
+          COMMIT: ${{ needs.latest.outputs.commit }}
+        run: |
+          notes="[$ORIGINAL](https://github.com/$ORIGINAL) at [\`${COMMIT:0:7}\`](https://github.com/$ORIGINAL/commit/$COMMIT), built as it is by [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Checked only to start."
+          # A draft until every file is there: nobody finds a release that lacks one.
+          gh release create "$TAG" --draft --title "$TAG" --notes "$notes" --target "$GITHUB_SHA" builds/*
+          gh release edit "$TAG" --draft=false --latest
