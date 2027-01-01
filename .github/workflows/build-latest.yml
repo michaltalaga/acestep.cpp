@@ -133,16 +133,61 @@ jobs:
           cmake --build "$RUNNER_TEMP/spirv/build" --target install --config Release
           echo "CMAKE_PREFIX_PATH=$(cygpath -m "$RUNNER_TEMP/spirv-installed")" >> "$GITHUB_ENV"
 
+      # Most of a build's time is CUDA's part, which seldom changes: what is compiled is kept for the next build, which compiles only what changed.
+      - name: What was compiled before
+        if: matrix.backend == 'cuda13'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: compiled-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: compiled-${{ matrix.os }}-
+      - name: ccache
+        if: matrix.backend == 'cuda13'
+        env:
+          RELEASE: https://github.com/ccache/ccache/releases/download/v4.14.4
+        run: |
+          if [ "${{ matrix.os }}" = windows ]; then
+            file=ccache-4.14.4-windows-x86_64.zip sha256=e3084bd3660319dd27d561edb95e33a926b11ca1617985ea50ed8a2ec24fe80e
+          else
+            file=ccache-4.14.4-linux-x86_64-musl-static.tar.gz sha256=0bc8e7d2f7f23a9c31d824955d51e6b61eb4ffbe32ae2615696769d87c3a07a2
+          fi
+          mkdir "$RUNNER_TEMP/ccache" && cd "$RUNNER_TEMP/ccache"
+          curl -fsSL --retry 5 -o "$file" "$RELEASE/$file"
+          echo "$sha256  $file" | sha256sum -c -
+          case "$file" in
+            *.zip) 7z e -bso0 "$file" -r ccache.exe ;;
+            *) tar -xzf "$file" --strip-components=1 ;;
+          esac
+          echo "${{ runner.temp }}/ccache" >> "$GITHUB_PATH"
+          {
+            echo "CCACHE_DIR=${{ github.workspace }}/.ccache"
+            echo "CCACHE_MAXSIZE=1G"
+            echo "CCACHE_COMPILERCHECK=content"
+            echo "CMAKE_C_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=ccache"
+            echo "CMAKE_CUDA_COMPILER_LAUNCHER=ccache"
+          } >> "$GITHUB_ENV"
+
       # For any x64 processor with AVX2, not the runner's own (GGML_NATIVE); and with ggml's threads, not OpenMP's, whose library a clean
       # machine may lack. The CUDA cards are the original's choice: Turing and newer.
+      # It is stopped before the job's own time is up, so that what it compiled is still kept, and the next run goes on from there.
       - name: Build
+        timeout-minutes: 270
         run: |
           case "${{ matrix.backend }}" in
             cuda13) backend=-DGGML_CUDA=ON ;;
             vulkan) backend=-DGGML_VULKAN=ON ;;
           esac
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF "$backend" -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+          [ "${{ matrix.backend }}" != cuda13 ] || ccache --zero-stats
           cmake --build build --target ace-server
+          [ "${{ matrix.backend }}" != cuda13 ] || ccache --show-stats
+      - name: Keep what is compiled
+        if: ${{ !cancelled() && matrix.backend == 'cuda13' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: compiled-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       # The server, its libraries, and what a clean machine lacks: the CUDA runtime, and on Windows Microsoft's C++ runtime.
       - name: Package
@@ -210,6 +255,27 @@ jobs:
           path: acestep-*-x64-*
           compression-level: 0
           retention-days: 3
+
+  # GitHub deletes a cache that nothing has read for 7 days, and the original may go weeks without a change: on a day with nothing to build,
+  # what is compiled is only read.
+  keep:
+    name: Keep what is compiled · ${{ matrix.os }}
+    needs: latest
+    if: needs.latest.outputs.build == 'false'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, runner: windows-2022 }
+          - { os: linux, runner: ubuntu-22.04 }
+    steps:
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: compiled-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: compiled-${{ matrix.os }}-
 
   # All four builds, or none: a release is never half there.
   release:
